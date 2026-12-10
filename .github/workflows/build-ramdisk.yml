@@ -50,6 +50,15 @@ on:
         required: false
         type: boolean
         default: false
+      runner:
+        description: 'macOS runner (macos-15-intel avoids arm64 queue delays)'
+        required: true
+        type: choice
+        default: 'macos-15-intel'
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 jobs:
   prepare:
@@ -106,7 +115,7 @@ jobs:
   build-ramdisk:
     name: ${{ matrix.name }} (${{ matrix.product }}) - iOS ${{ matrix.version }}
     needs: prepare
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
     strategy:
       fail-fast: false
       matrix:
