@@ -1,0 +1,188 @@
+name: Build iOS Ramdisk (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: 'Build preset (ios14-a12 = iOS 14.7 for A12 devices)'
+        required: true
+        type: choice
+        default: 'ios14-a12'
+        options:
+          - ios14-a12
+          - ios16-all
+          - all-default
+          - custom
+      custom_product:
+        description: 'Only for custom preset: Device Product ID (e.g. iPhone12,1)'
+        required: false
+        type: string
+        default: 'iPhone12,1'
+      custom_version:
+        description: 'Only for custom preset: iOS Version (e.g. 16.6.1, 14.7, 18.4)'
+        required: false
+        type: string
+        default: '16.6.1'
+      kernel:
+        description: 'Kernel mode'
+        required: true
+        type: choice
+        default: 'patched'
+        options:
+          - patched
+          - stock
+      kpf_set:
+        description: 'Kernel patch set'
+        required: true
+        type: choice
+        default: 'auto'
+        options:
+          - auto
+          - ios18
+          - ios27
+      with_fw:
+        description: 'Include firmware components (--with-fw)'
+        required: true
+        type: boolean
+        default: true
+      dry_run:
+        description: 'Dry run only (show plan without building)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  prepare:
+    name: Prepare Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Generate device/version matrix
+        id: set-matrix
+        env:
+          PRESET: ${{ inputs.preset }}
+          CUSTOM_PRODUCT: ${{ inputs.custom_product }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          preset = os.environ["PRESET"]
+          custom_product = os.environ.get("CUSTOM_PRODUCT", "iPhone12,1").strip()
+          custom_version = os.environ.get("CUSTOM_VERSION", "16.6.1").strip()
+
+          a12_models = [
+              ("iPhone11,2", "iPhone-XS"),
+              ("iPhone11,6", "iPhone-XS-Max"),
+              ("iPhone11,8", "iPhone-XR"),
+          ]
+          a13_models = [
+              ("iPhone12,1", "iPhone-11"),
+              ("iPhone12,3", "iPhone-11-Pro"),
+              ("iPhone12,5", "iPhone-11-Pro-Max"),
+              ("iPhone12,8", "iPhone-SE2"),
+          ]
+
+          targets = []
+          if preset in ("all-default", "ios16-all"):
+              for prod, name in a12_models + a13_models:
+                  targets.append({"product": prod, "version": "16.6.1", "name": name})
+
+          if preset in ("all-default", "ios14-a12"):
+              for prod, name in a12_models:
+                  targets.append({"product": prod, "version": "14.7", "name": name})
+
+          if preset == "custom":
+              targets.append({
+                  "product": custom_product,
+                  "version": custom_version,
+                  "name": custom_product.replace(",", "_"),
+              })
+
+          print(f"matrix={json.dumps(targets)}")
+          PY
+
+  build-ramdisk:
+    name: ${{ matrix.name }} (${{ matrix.product }}) - iOS ${{ matrix.version }}
+    needs: prepare
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore executable permissions
+        run: |
+          chmod +x ./*.sh scripts/*.sh
+          chmod +x bin/* tools/darwin/* || true
+          find patch -maxdepth 1 -name '*.sh' -exec chmod +x {} + || true
+
+      - name: Install macOS dependencies (Bash 5+, ipsw, Python packages)
+        run: |
+          if [[ -x /opt/homebrew/bin/brew ]]; then
+            eval "$(/opt/homebrew/bin/brew shellenv)"
+          elif [[ -x /usr/local/bin/brew ]]; then
+            eval "$(/usr/local/bin/brew shellenv)"
+          fi
+
+          # macOS ships with Bash 3.2; build4.sh uses Bash 4+ associative arrays (declare -A)
+          brew install bash
+          brew install blacktop/tap/ipsw || brew install ipsw || true
+
+          bash ./setup.sh
+          bash ./status.sh
+
+      - name: Build SSH Ramdisk (${{ matrix.product }} - iOS ${{ matrix.version }})
+        env:
+          INPUT_PRODUCT: ${{ matrix.product }}
+          INPUT_VERSION: ${{ matrix.version }}
+          INPUT_KERNEL: ${{ inputs.kernel }}
+          INPUT_KPF_SET: ${{ inputs.kpf_set }}
+          INPUT_WITH_FW: ${{ inputs.with_fw }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ -x /opt/homebrew/bin/brew ]]; then
+            eval "$(/opt/homebrew/bin/brew shellenv)"
+          elif [[ -x /usr/local/bin/brew ]]; then
+            eval "$(/usr/local/bin/brew shellenv)"
+          fi
+
+          ARGS=(
+            --product "$INPUT_PRODUCT"
+            --version "$INPUT_VERSION"
+            --kernel "$INPUT_KERNEL"
+            --kpf-set "$INPUT_KPF_SET"
+          )
+
+          if [[ "$INPUT_WITH_FW" == "true" ]]; then
+            ARGS+=(--with-fw)
+          else
+            ARGS+=(--no-fw)
+          fi
+
+          if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+            ARGS+=(--dry-run)
+          fi
+
+          echo "Running: bash ./build4.sh ${ARGS[*]}"
+          bash ./build4.sh "${ARGS[@]}"
+
+      - name: List built bootchain files
+        if: ${{ !inputs.dry_run }}
+        run: |
+          ls -la bootchain/
+          find bootchain -maxdepth 2 -ls
+
+      - name: Upload bootchain artifact
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootchain-${{ matrix.name }}-${{ matrix.product }}-iOS-${{ matrix.version }}
+          path: bootchain/
+          if-no-files-found: error
+          retention-days: 14
